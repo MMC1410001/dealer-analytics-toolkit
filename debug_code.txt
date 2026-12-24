@@ -1,0 +1,392 @@
+############## for pan
+@router.post("/process")
+async def process_pan_document(
+    document_base64: Optional[str] = Form(None),
+    document: Optional[UploadFile] = File(None),
+    name: str = Form(...),
+    permanent_account_number: str = Form(...)
+):
+    """
+    Process PAN Card and extract data with matching
+    """
+    
+    import time
+    start_total = time.time()
+    
+    print(f"[START] PAN process started - {time.strftime('%Y-%m-%d %H:%M:%S')}")
+    
+    # Step 1: Validate inputs
+    if not document_base64 and not document:
+        raise HTTPException(
+            status_code=400,
+            detail="Either 'document_base64' or 'document' file upload must be provided"
+        )
+    
+    if document_base64 and document:
+        raise HTTPException(
+            status_code=400,
+            detail="Provide either 'document_base64' OR 'document' file upload, not both"
+        )
+    
+    temp_dir = tempfile.mkdtemp()
+    temp_file_path = None
+    
+    try:
+        # Step 2: Handle base64 or file upload
+        step2_start = time.time()
+        print(f"[STEP 2] Handling document input...")
+        
+        if document_base64:
+            try:
+                if ',' in document_base64:
+                    document_base64 = document_base64.split(',')[1]
+                
+                file_bytes = base64.b64decode(document_base64, validate=True)
+            except Exception as e:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Invalid base64 string. Please provide a valid base64 encoded file."
+                )
+            
+            # Detect file type by checking file signature (magic bytes)
+            file_ext = None
+            
+            if file_bytes.startswith(b'%PDF'):
+                file_ext = '.pdf'
+            elif file_bytes.startswith(b'\xff\xd8\xff'):
+                file_ext = '.jpg'
+            elif file_bytes.startswith(b'\x89PNG'):
+                file_ext = '.png'
+            elif file_bytes.startswith(b'II*\x00') or file_bytes.startswith(b'MM\x00*'):
+                file_ext = '.tiff'
+            elif file_bytes.startswith(b'BM'):
+                file_ext = '.bmp'
+            else:
+                try:
+                    img = Image.open(BytesIO(file_bytes))
+                    file_ext = f'.{img.format.lower()}'
+                    img.close()
+                except:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="Invalid file format. Supported formats: PDF, JPG, PNG, TIFF, BMP"
+                    )
+            
+            temp_file_path = os.path.join(temp_dir, f"document{file_ext}")
+            with open(temp_file_path, "wb") as f:
+                f.write(file_bytes)
+        
+        else:
+            file_ext = Path(document.filename).suffix.lower()
+            
+            supported_extensions = ['.pdf', '.jpg', '.jpeg', '.png', '.tiff', '.bmp']
+            if file_ext not in supported_extensions:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Invalid file type '{file_ext}'. Supported formats: PDF, JPG, JPEG, PNG, TIFF, BMP"
+                )
+            
+            temp_file_path = os.path.join(temp_dir, document.filename)
+            with open(temp_file_path, "wb") as buffer:
+                shutil.copyfileobj(document.file, buffer)
+        
+        print(f"[STEP 2] Document saved ({time.time() - step2_start:.2f}s)")
+        
+        # Step 3: Extract text using EasyOCR
+        step3_start = time.time()
+        print(f"[STEP 3] Extracting text with EasyOCR...")
+        
+        try:
+            easyocr_extractor = get_easyocr_extractor()
+            extracted_text = easyocr_extractor.extract_text(temp_file_path)
+        except Exception as e:
+            print(f"[ERROR STEP 3] Text extraction failed: {str(e)}")
+            raise HTTPException(
+                status_code=400,
+                detail="Text extraction failed"
+            )
+        
+        if not extracted_text or len(extracted_text.strip()) < 20:
+            print(f"[ERROR STEP 3] Insufficient text extracted ({len(extracted_text)} chars)")
+            raise HTTPException(
+                status_code=400,
+                detail="Unable to extract sufficient text from document"
+            )
+        
+        print(f"[STEP 3] Text extracted ({time.time() - step3_start:.2f}s) - {len(extracted_text)} chars")
+        
+        # Step 4: Extract PAN data
+        step4_start = time.time()
+        print(f"[STEP 4] Extracting PAN data...")
+        
+        try:
+            extracted_data = PANExtractor.extract(extracted_text)
+        except Exception as e:
+            print(f"[ERROR STEP 4] PAN extraction failed: {str(e)}")
+            raise HTTPException(
+                status_code=400,
+                detail=f"PAN extraction failed: {str(e)}"
+            )
+        
+        if not extracted_data.get("permanent_account_number"):
+            print(f"[ERROR STEP 4] PAN number not found")
+            raise HTTPException(
+                status_code=400,
+                detail="Not a valid PAN Card"
+            )
+        
+        print(f"[STEP 4] PAN data extracted ({time.time() - step4_start:.2f}s) - pan={extracted_data.get('permanent_account_number')}, name={extracted_data.get('name')}, date={extracted_data.get('date_of_incorporation')}")
+        
+        # Step 5: Compare PAN numbers
+        step5_start = time.time()
+        print(f"[STEP 5] Comparing PAN numbers...")
+        
+        try:
+            pan_match = compare_pan_numbers(
+                permanent_account_number, 
+                extracted_data["permanent_account_number"]
+            )
+        except Exception as e:
+            print(f"[ERROR STEP 5] PAN comparison failed: {str(e)}")
+            raise HTTPException(
+                status_code=500,
+                detail=f"PAN comparison error: {str(e)}"
+            )
+        
+        print(f"[STEP 5] PAN comparison completed ({time.time() - step5_start:.2f}s) - match={pan_match}")
+        
+        # Step 6: Name matching
+        step6_start = time.time()
+        print(f"[STEP 6] Performing name matching...")
+        
+        try:
+            name_matcher = NameMatcher(threshold=90)
+            name_match = name_matcher.match(name, extracted_data["name"])
+        except Exception as e:
+            print(f"[ERROR STEP 6] Name matching failed: {str(e)}")
+            raise HTTPException(
+                status_code=500,
+                detail=f"Name matching error: {str(e)}"
+            )
+        
+        print(f"[STEP 6] Name matching completed ({time.time() - step6_start:.2f}s) - score={name_match['score']}")
+        
+        # Step 7: Build response
+        response = {
+            "permanent_account_number": extracted_data["permanent_account_number"],
+            "name": extracted_data["name"],
+            "date_of_incorporation": extracted_data["date_of_incorporation"],
+            "permanent_account_number_match": "yes" if pan_match else "no",
+            "name_match_score": name_match["score"]
+        }
+        
+        total_time = time.time() - start_total
+        print(f"[END] PAN process completed successfully in {total_time:.2f}s")
+        
+        return JSONResponse(content=response)
+    
+    except HTTPException as he:
+        print(f"[ERROR] HTTPException: {he.detail}")
+        raise he
+    except Exception as e:
+        print(f"[ERROR] Unexpected error: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Processing error: {str(e)}")
+    finally:
+        try:
+            shutil.rmtree(temp_dir)
+        except:
+            pass
+        
+        if document_base64:
+            try:
+                del file_bytes
+            except:
+                pass
+        
+        gc.collect()
+
+
+############## for cheque
+@router.post("/process")
+async def process_cheque_document(
+    document_base64: Optional[str] = Form(None),
+    document: Optional[UploadFile] = File(None),
+    name: str = Form(...),
+    account_number: str = Form(...),
+    ifsc_code: str = Form(...)
+):
+    """Process Cheque and extract data with matching"""
+    
+    import time
+    start_total = time.time()
+    
+    print(f"[START] Cheque process started - {time.strftime('%Y-%m-%d %H:%M:%S')}")
+    
+    # Step 1: Validate inputs
+    if not document_base64 and not document:
+        raise HTTPException(status_code=400, detail="Either 'document_base64' or 'document' file upload must be provided")
+    
+    if document_base64 and document:
+        raise HTTPException(status_code=400, detail="Provide either 'document_base64' OR 'document' file upload, not both")
+    
+    temp_dir = tempfile.mkdtemp()
+    temp_file_path = None
+    
+    try:
+        # Step 2: Handle base64 or file upload
+        step2_start = time.time()
+        print(f"[STEP 2] Handling document input...")
+        
+        if document_base64:
+            try:
+                if ',' in document_base64:
+                    document_base64 = document_base64.split(',')[1]
+                
+                file_bytes = base64.b64decode(document_base64, validate=True)
+            except Exception as e:
+                raise HTTPException(status_code=400, detail="Invalid base64 string")
+            
+            # Detect file type
+            file_ext = None
+            if file_bytes.startswith(b'%PDF'):
+                file_ext = '.pdf'
+            elif file_bytes.startswith(b'\xff\xd8\xff'):
+                file_ext = '.jpg'
+            elif file_bytes.startswith(b'\x89PNG'):
+                file_ext = '.png'
+            elif file_bytes.startswith(b'II*\x00') or file_bytes.startswith(b'MM\x00*'):
+                file_ext = '.tiff'
+            elif file_bytes.startswith(b'BM'):
+                file_ext = '.bmp'
+            else:
+                try:
+                    img = Image.open(BytesIO(file_bytes))
+                    file_ext = f'.{img.format.lower()}'
+                    img.close()
+                except:
+                    raise HTTPException(status_code=400, detail="Invalid file format")
+            
+            temp_file_path = os.path.join(temp_dir, f"document{file_ext}")
+            with open(temp_file_path, "wb") as f:
+                f.write(file_bytes)
+        
+        else:
+            file_ext = Path(document.filename).suffix.lower()
+            
+            supported_extensions = ['.pdf', '.jpg', '.jpeg', '.png', '.tiff', '.bmp']
+            if file_ext not in supported_extensions:
+                raise HTTPException(status_code=400, detail=f"Invalid file type '{file_ext}'")
+            
+            temp_file_path = os.path.join(temp_dir, document.filename)
+            with open(temp_file_path, "wb") as buffer:
+                shutil.copyfileobj(document.file, buffer)
+        
+        print(f"[STEP 2] Document saved ({time.time() - step2_start:.2f}s)")
+        
+        # Step 3: Text extraction
+        step3_start = time.time()
+        print(f"[STEP 3] Extracting text with EasyOCR...")
+        
+        try:
+            extractor = CascadingChequeExtractor()
+            plain_text = extractor.easyocr.extract_text(temp_file_path)
+        except Exception as e:
+            print(f"[ERROR STEP 3] Text extraction failed: {str(e)}")
+            raise HTTPException(status_code=400, detail="Text extraction failed")
+        
+        if not plain_text or len(plain_text.strip()) < 20:
+            print(f"[ERROR STEP 3] Insufficient text extracted chars)")
+            raise HTTPException(status_code=400, detail="Unable to extract sufficient text from document")
+        
+        print(f"[STEP 3] Text extracted ({time.time() - step3_start:.2f}s) - {len(plain_text)} chars")
+        
+        # Step 4: Cheque validation
+        step4_start = time.time()
+        print(f"[STEP 4] Validating cheque keywords...")
+        
+        text_lower = plain_text.lower()
+        cheque_keywords = ['pay', 'pay to', 'rupees', 'rupees only', 'rs', 'account', 'ifsc', 'micr', 'cheque', 'bank']
+        
+        matched_keywords = []
+        for keyword in cheque_keywords:
+            if ' ' in keyword:
+                if keyword in text_lower:
+                    matched_keywords.append(keyword)
+            else:
+                pattern = r'\b' + re.escape(keyword) + r'\b'
+                if re.search(pattern, text_lower):
+                    matched_keywords.append(keyword)
+        
+        keyword_count = len(matched_keywords)
+        print(f"[STEP 4] Keywords found: {keyword_count} - {matched_keywords}")
+        
+        if keyword_count < 2:
+            print(f"[ERROR STEP 4] Not a valid cheque")
+            raise HTTPException(status_code=400, detail="Not a valid Cheque")
+        
+        print(f"[STEP 4] Cheque validated ({time.time() - step4_start:.2f}s)")
+        
+        # Step 5: Data extraction
+        step5_start = time.time()
+        print(f"[STEP 5] Extracting cheque data...")
+        
+        try:
+            extracted_data = extractor.extract(temp_file_path, temp_dir, plain_text=plain_text)
+        except Exception as e:
+            print(f"[ERROR STEP 5] Extraction failed: {str(e)}")
+            raise HTTPException(status_code=400, detail=f"Extraction failed: {str(e)}")
+        
+        if not extracted_data.get("ifsc_code"):
+            print(f"[ERROR STEP 5] IFSC code missing")
+            raise HTTPException(status_code=400, detail="Not a valid Cheque document")
+        
+        print(f"[STEP 5] Data extracted ({time.time() - step5_start:.2f}s) - ifsc={extracted_data.get('ifsc_code')}, account={extracted_data.get('account_number')}, name={extracted_data.get('name')}")
+        
+        # Step 6: Matching
+        step6_start = time.time()
+        print(f"[STEP 6] Performing matching...")
+        
+        try:
+            match_code = calculate_match_code(
+                account_number,
+                extracted_data["account_number"] if extracted_data["account_number"] else "",
+                ifsc_code,
+                extracted_data["ifsc_code"] if extracted_data["ifsc_code"] else ""
+            )
+            
+            name_matcher = NameMatcher(threshold=90)
+            name_match = name_matcher.match(name, extracted_data["name"])
+            
+        except Exception as e:
+            print(f"[ERROR STEP 6] Matching failed: {str(e)}")
+            raise HTTPException(status_code=500, detail=f"Matching error: {str(e)}")
+        
+        print(f"[STEP 6] Matching completed ({time.time() - step6_start:.2f}s) - match_code={match_code}, name_score={name_match['score']}")
+        
+        # Step 7: Response
+        response = {
+            "ifsc_code": extracted_data["ifsc_code"],
+            "account_number": extracted_data["account_number"],
+            "name": extracted_data["name"],
+            "match_code": match_code,
+            "name_match_score": name_match["score"]
+        }
+        
+        total_time = time.time() - start_total
+        print(f"[END] Cheque process completed successfully in {total_time:.2f}s")
+        
+        return JSONResponse(content=response)
+    
+    except HTTPException as he:
+        print(f"[ERROR] HTTPException: {he.detail}")
+        raise he
+    except Exception as e:
+        print(f"[ERROR] Unexpected error: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Processing error: {str(e)}")
+    finally:
+        try:
+            shutil.rmtree(temp_dir)
+        except:
+            pass
+        
+        gc.collect()

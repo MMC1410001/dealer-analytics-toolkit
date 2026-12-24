@@ -1,0 +1,7 @@
+__pycache__/
+birvenv
+data/
+acmevenv
+desktop.ini
+.env
+logs/
